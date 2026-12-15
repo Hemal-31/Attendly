@@ -1,0 +1,388 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function profile() {
+      return get(userPath(request.auth.uid)).data;
+    }
+
+    function activeRole(role) {
+      return signedIn()
+        && profile().role == role
+        && profile().isActive == true;
+    }
+
+    function isAdmin() {
+      return activeRole('ADMIN');
+    }
+
+    function isTeacher() {
+      return activeRole('TEACHER');
+    }
+
+    function isStudent() {
+      return activeRole('STUDENT');
+    }
+
+    function roomPath(roomType, roomId) {
+      return roomType == 'LAB'
+        ? /databases/$(database)/documents/labs/$(roomId)
+        : /databases/$(database)/documents/classrooms/$(roomId);
+    }
+
+    function sessionPath(sessionId) {
+      return /databases/$(database)/documents/attendanceSessions/$(sessionId);
+    }
+
+    function lockPath(roomType, roomId) {
+      return /databases/$(database)/documents/activeSessionLocks/$(roomType + '_' + roomId);
+    }
+
+    function validCoordinate(latitude, longitude, accuracy, maxAccuracy) {
+      return latitude is number
+        && longitude is number
+        && accuracy is number
+        && latitude >= -90
+        && latitude <= 90
+        && longitude >= -180
+        && longitude <= 180
+        && accuracy > 0
+        && accuracy <= maxAccuracy;
+    }
+
+    function validSessionStart(sessionId) {
+      let session = request.resource.data;
+      let roomRef = roomPath(session.roomType, session.roomId);
+      let lockRef = lockPath(session.roomType, session.roomId);
+      return session.keys().hasAll([
+          'sessionId', 'teacherId', 'teacherName', 'roomId', 'roomType',
+          'roomName', 'teacherLatitude', 'teacherLongitude', 'teacherAccuracy',
+          'attendanceRadius', 'status', 'startTime', 'endTime', 'expiresAt',
+          'isActive', 'createdAt'
+        ])
+        && session.keys().hasOnly([
+          'sessionId', 'teacherId', 'teacherName', 'roomId', 'roomType',
+          'roomName', 'teacherLatitude', 'teacherLongitude', 'teacherAccuracy',
+          'attendanceRadius', 'status', 'startTime', 'endTime', 'expiresAt',
+          'isActive', 'createdAt'
+        ])
+        && session.sessionId == sessionId
+        && session.teacherId == request.auth.uid
+        && session.teacherName == profile().name
+        && session.roomType in ['CLASSROOM', 'LAB']
+        && (
+          (session.roomType == 'CLASSROOM' && session.roomId.matches('^H[0-9]{3,}$'))
+          || (session.roomType == 'LAB' && session.roomId.matches('^L[0-9]{3,}$'))
+        )
+        && exists(roomRef)
+        && get(roomRef).data.isActive == true
+        && get(roomRef).data.roomType == session.roomType
+        && get(roomRef).data.roomName == session.roomName
+        && validCoordinate(
+          session.teacherLatitude,
+          session.teacherLongitude,
+          session.teacherAccuracy,
+          100
+        )
+        && session.attendanceRadius == 30
+        && session.status == 'ACTIVE'
+        && session.startTime == request.time
+        && session.createdAt == request.time
+        && session.endTime == null
+        && session.isActive == true
+        && session.expiresAt > request.time
+        && session.expiresAt <= request.time + duration.value(2, 'h')
+        && (
+          !exists(lockRef)
+          || get(lockRef).data.isActive != true
+          || get(lockRef).data.expiresAt <= request.time
+        )
+        && existsAfter(lockRef)
+        && getAfter(lockRef).data.sessionId == sessionId
+        && getAfter(lockRef).data.teacherId == request.auth.uid
+        && getAfter(lockRef).data.isActive == true;
+    }
+
+    function validLockStart(lockId) {
+      let lock = request.resource.data;
+      let sessionRef = sessionPath(lock.sessionId);
+      return lock.keys().hasAll([
+          'sessionId', 'roomId', 'roomType', 'teacherId', 'isActive',
+          'startTime', 'expiresAt', 'endTime'
+        ])
+        && lock.keys().hasOnly([
+          'sessionId', 'roomId', 'roomType', 'teacherId', 'isActive',
+          'startTime', 'expiresAt', 'endTime'
+        ])
+        && lock.roomType in ['CLASSROOM', 'LAB']
+        && lockId == lock.roomType + '_' + lock.roomId
+        && lock.teacherId == request.auth.uid
+        && lock.isActive == true
+        && lock.startTime == request.time
+        && lock.endTime == null
+        && lock.expiresAt > request.time
+        && lock.expiresAt <= request.time + duration.value(2, 'h')
+        && existsAfter(sessionRef)
+        && getAfter(sessionRef).data.sessionId == lock.sessionId
+        && getAfter(sessionRef).data.teacherId == request.auth.uid
+        && getAfter(sessionRef).data.roomId == lock.roomId
+        && getAfter(sessionRef).data.roomType == lock.roomType
+        && getAfter(sessionRef).data.isActive == true
+        && getAfter(sessionRef).data.expiresAt == lock.expiresAt;
+    }
+
+    function validSessionEnd(sessionId) {
+      let session = request.resource.data;
+      let lockRef = lockPath(resource.data.roomType, resource.data.roomId);
+      return isTeacher()
+        && resource.data.teacherId == request.auth.uid
+        && resource.data.isActive == true
+        && session.diff(resource.data).affectedKeys().hasOnly([
+          'isActive', 'status', 'endTime', 'endReason'
+        ])
+        && session.isActive == false
+        && session.status == 'ENDED'
+        && session.endTime == request.time
+        && session.endReason == 'ENDED'
+        && existsAfter(lockRef)
+        && getAfter(lockRef).data.sessionId == sessionId
+        && getAfter(lockRef).data.isActive == false
+        && getAfter(lockRef).data.endTime == request.time;
+    }
+
+    function validLockEnd() {
+      let lock = request.resource.data;
+      let sessionRef = sessionPath(lock.sessionId);
+      return isTeacher()
+        && resource.data.teacherId == request.auth.uid
+        && resource.data.isActive == true
+        && lock.diff(resource.data).affectedKeys().hasOnly(['isActive', 'endTime'])
+        && lock.sessionId == resource.data.sessionId
+        && lock.isActive == false
+        && lock.endTime == request.time
+        && existsAfter(sessionRef)
+        && getAfter(sessionRef).data.teacherId == request.auth.uid
+        && getAfter(sessionRef).data.isActive == false
+        && getAfter(sessionRef).data.status == 'ENDED'
+        && getAfter(sessionRef).data.endTime == request.time;
+    }
+
+    function withinRuleGeofence(session, attendance) {
+      let coordinateBound = 0.00019;
+      return attendance.studentLatitude >= session.teacherLatitude - coordinateBound
+        && attendance.studentLatitude <= session.teacherLatitude + coordinateBound
+        && attendance.studentLongitude >= session.teacherLongitude - coordinateBound
+        && attendance.studentLongitude <= session.teacherLongitude + coordinateBound;
+    }
+
+    function validAttendanceCreate(attendanceId) {
+      let attendance = request.resource.data;
+      let sessionRef = sessionPath(attendance.sessionId);
+      let roomRef = roomPath(attendance.roomType, attendance.roomId);
+      return isStudent()
+        && attendance.keys().hasAll([
+          'studentId', 'studentName', 'studentEmail', 'studentPhotoURL',
+          'sessionId', 'roomId', 'roomType', 'roomName', 'teacherId',
+          'teacherName', 'studentLatitude', 'studentLongitude', 'studentAccuracy',
+          'calculatedDistance', 'status', 'requestedAt', 'markedAt'
+        ])
+        && attendance.keys().hasOnly([
+          'studentId', 'studentName', 'studentEmail', 'studentPhotoURL',
+          'sessionId', 'roomId', 'roomType', 'roomName', 'teacherId',
+          'teacherName', 'studentLatitude', 'studentLongitude', 'studentAccuracy',
+          'calculatedDistance', 'status', 'requestedAt', 'markedAt'
+        ])
+        && attendanceId == request.auth.uid + '_' + attendance.sessionId
+        && attendance.studentId == request.auth.uid
+        && attendance.studentName == profile().name
+        && attendance.studentEmail == profile().email
+        && attendance.studentPhotoURL == profile().photoURL
+        && attendance.status == 'PRESENT'
+        && attendance.requestedAt == request.time
+        && attendance.markedAt == request.time
+        && validCoordinate(
+          attendance.studentLatitude,
+          attendance.studentLongitude,
+          attendance.studentAccuracy,
+          50
+        )
+        && attendance.calculatedDistance is number
+        && attendance.calculatedDistance >= 0
+        && attendance.calculatedDistance <= 30
+        && exists(sessionRef)
+        && get(sessionRef).data.isActive == true
+        && get(sessionRef).data.expiresAt > request.time
+        && get(sessionRef).data.roomId == attendance.roomId
+        && get(sessionRef).data.roomType == attendance.roomType
+        && get(sessionRef).data.roomName == attendance.roomName
+        && get(sessionRef).data.teacherId == attendance.teacherId
+        && get(sessionRef).data.teacherName == attendance.teacherName
+        && withinRuleGeofence(get(sessionRef).data, attendance)
+        && exists(roomRef)
+        && get(roomRef).data.isActive == true
+        && get(roomRef).data.roomType == attendance.roomType
+        && get(roomRef).data.roomName == attendance.roomName;
+    }
+
+    match /users/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow list: if false;
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly([
+          'uid', 'name', 'email', 'photoURL', 'role', 'isActive', 'createdAt'
+        ])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.role in ['STUDENT', 'TEACHER']
+        && request.resource.data.isActive == true;
+      allow update: if signedIn()
+        && request.auth.uid == uid
+        && resource.data.role == null
+        && resource.data.isActive == true
+        && request.resource.data.role in ['STUDENT', 'TEACHER']
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role']);
+      allow delete: if false;
+    }
+
+    function validRoomDocument(roomId, roomType) {
+      return request.resource.data.keys().hasAll([
+          'roomId', 'roomName', 'roomType', 'isActive', 'createdAt', 'createdBy'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'roomId', 'roomName', 'roomType', 'isActive', 'createdAt', 'createdBy'
+        ])
+        && request.resource.data.roomId == roomId
+        && request.resource.data.roomName == roomId
+        && request.resource.data.roomType == roomType
+        && request.resource.data.isActive is bool
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.createdBy == request.auth.uid;
+    }
+
+    function validLegacyLabCopy(roomId) {
+      let legacyPath = /databases/$(database)/documents/classrooms/$(roomId);
+      return exists(legacyPath)
+        && get(legacyPath).data.roomType == 'LAB'
+        && request.resource.data.keys().hasAll([
+          'roomId', 'roomName', 'roomType', 'isActive', 'createdAt', 'createdBy'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'roomId', 'roomName', 'roomType', 'isActive', 'createdAt', 'createdBy'
+        ])
+        && request.resource.data.roomId == roomId
+        && request.resource.data.roomName == get(legacyPath).data.roomName
+        && request.resource.data.roomType == 'LAB'
+        && request.resource.data.isActive == (
+          get(legacyPath).data.isActive == null ? true : get(legacyPath).data.isActive
+        )
+        && request.resource.data.createdAt == (
+          get(legacyPath).data.createdAt == null
+            ? request.time
+            : get(legacyPath).data.createdAt
+        )
+        && request.resource.data.createdBy == (
+          get(legacyPath).data.createdBy == null
+            ? request.auth.uid
+            : get(legacyPath).data.createdBy
+        );
+    }
+
+    function validLegacyLabRemoval(roomId) {
+      let labPath = /databases/$(database)/documents/labs/$(roomId);
+      return isAdmin()
+        && resource.data.roomType == 'LAB'
+        && existsAfter(labPath)
+        && getAfter(labPath).data.roomId == roomId
+        && getAfter(labPath).data.roomType == 'LAB'
+        && getAfter(labPath).data.roomName == resource.data.roomName;
+    }
+
+    match /classrooms/{roomId} {
+      allow read: if isAdmin() || isTeacher() || isStudent();
+      allow create: if isAdmin()
+        && validRoomDocument(roomId, 'CLASSROOM')
+        && roomId.matches('^H[0-9]{3,}$');
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isActive'])
+        && request.resource.data.isActive is bool;
+      allow delete: if validLegacyLabRemoval(roomId);
+    }
+
+    match /labs/{roomId} {
+      allow read: if isAdmin() || isTeacher() || isStudent();
+      allow create: if isAdmin() && (
+        (
+          validRoomDocument(roomId, 'LAB')
+          && roomId.matches('^L[0-9]{3,}$')
+        )
+        || validLegacyLabCopy(roomId)
+      );
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isActive'])
+        && request.resource.data.isActive is bool;
+      allow delete: if false;
+    }
+
+    match /roomNameIndex/{roomName} {
+      allow read, write: if false;
+    }
+
+    match /systemMetadata/{documentId} {
+      allow read, write: if false;
+    }
+
+    match /attendanceSessions/{sessionId} {
+      allow read: if (isTeacher() && resource.data.teacherId == request.auth.uid)
+        || (isStudent() && resource.data.isActive == true)
+        || isAdmin();
+      allow create: if isTeacher() && validSessionStart(sessionId);
+      allow update: if validSessionEnd(sessionId);
+      allow delete: if false;
+    }
+
+    match /activeSessionLocks/{lockId} {
+      allow get: if isTeacher();
+      allow list: if false;
+      allow create: if isTeacher() && validLockStart(lockId);
+      allow update: if isTeacher() && (
+        (
+          (resource.data.isActive == false || resource.data.expiresAt <= request.time)
+          && validLockStart(lockId)
+        )
+        || validLockEnd()
+      );
+      allow delete: if false;
+    }
+
+    match /attendance/{attendanceId} {
+      allow get: if isAdmin()
+        || (isTeacher() && resource.data.teacherId == request.auth.uid)
+        || (isStudent() && attendanceId.matches('^' + request.auth.uid + '_.*$'));
+      allow list: if isAdmin()
+        || (isTeacher() && resource.data.teacherId == request.auth.uid)
+        || (isStudent() && resource.data.studentId == request.auth.uid);
+      allow create: if validAttendanceCreate(attendanceId);
+      allow update, delete: if false;
+    }
+
+    match /sessionLocations/{sessionId} {
+      allow read, write: if false;
+    }
+
+    match /appSettings/{settingsId} {
+      allow read: if isTeacher();
+      allow create, update, delete: if false;
+    }
+
+    match /auditLogs/{logId} {
+      allow read, write: if false;
+    }
+  }
+}
